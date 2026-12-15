@@ -5,8 +5,8 @@
 #
 # /// script
 # dependencies = [
-#   "tinyalign",
 #   "pysam",
+#   "tinyalign",
 # ]
 # ///
 """
@@ -16,16 +16,21 @@ Error-correct cell barcodes
 from itertools import product
 import random
 import sys
+from pathlib import Path
 from contextlib import ExitStack
 from collections import Counter
 from itertools import product
 from typing import Dict, Tuple, Iterator
-from tinyalign import hamming_distance
 from argparse import ArgumentParser
+
 from pysam import AlignmentFile, AlignedSegment
+from tinyalign import hamming_distance
+
 
 RAW_CELL_BARCODE_TAG = "CR"
 CORRECTED_CELL_BARCODE_TAG = "CB"
+BC1_LENGTH = 10
+BC2_LENGTH = 10
 
 
 def main():
@@ -34,6 +39,8 @@ def main():
     parser.add_argument(
         "--output",
         "-o",
+        type=Path,
+        required=True,
         help="Output BAM file. For demultiplexing, add {barcode} to the output file name to turn it into a filename template",
     )
     # parser.add_argument("--length", "-l", default=8, type=int, help="Barcode length")
@@ -42,12 +49,22 @@ def main():
     )
     parser.add_argument("bam")
     args = parser.parse_args()
+    run(**vars(args))
+
+
+def run(
+    output: Path,
+    mismatches: int,
+    bam: Path,
+):
+    print("Reading raw cell barcodes from this tag:", RAW_CELL_BARCODE_TAG)
+    print("Writing corrected barcodes to this tag:", CORRECTED_CELL_BARCODE_TAG)
 
     # Count how often cell barcodes occur
     counts1 = Counter()
     counts2 = Counter()
-    with AlignmentFile(args.bam) as bam:
-        for record in bam:
+    with AlignmentFile(bam) as inbam:
+        for record in inbam:
             # What is in the CB tag was concatenated from two index sequences
             cb1, cb2 = extract_cell_barcodes(record.get_tag(RAW_CELL_BARCODE_TAG))
             counts1[cb1] += 1
@@ -60,17 +77,13 @@ def main():
     print(*barcodes1)
     print(*barcodes2)
 
-    corrector = CellbarcodeCorrector(barcodes1, barcodes2, args.mismatches)
+    corrector = CellbarcodeCorrector(barcodes1, barcodes2, mismatches)
 
-    if not args.output:
-        print("No output file given, exiting")
-        return
-
-    with AlignmentFile(args.bam) as inbam:
-        if "{barcode}" in args.output:
+    with AlignmentFile(bam) as inbam:
+        if "{barcode}" in str(output):
             # Demultiplex
             paths = {
-                seq1 + seq2: args.output.replace("{barcode}", seq1 + seq2)
+                seq1 + seq2: Path(str(output).replace("{barcode}", seq1 + seq2))
                 for seq1, seq2 in product(barcodes1, barcodes2)
             }
             with ExitStack() as stack:
@@ -84,7 +97,7 @@ def main():
                         files[corrected].write(record)
         else:
             # No demultiplexing
-            with AlignmentFile(args.output, mode="wb", template=inbam) as outbam:
+            with AlignmentFile(output, mode="wb", template=inbam) as outbam:
                 for record in inbam:
                     corrector.correct_one_read(record)
                     outbam.write(record)
@@ -159,8 +172,9 @@ class CellbarcodeCorrector:
 
 def extract_cell_barcodes(cb: str) -> tuple[str, str]:
     """Extract the two cell barcodes from the CB tag"""
-    # TODO currently hardcoded
-    return cb[:10], cb[10:]
+    assert len(cb) == BC1_LENGTH + BC2_LENGTH + 1, f"CB expected to consist of two barcodes of length {BC1_LENGTH}+{BC2_LENGTH}, separated by '-'"
+
+    return cb[:BC1_LENGTH], cb[-BC2_LENGTH:]
 
 
 def hamming_sphere(s: str, k: int) -> Iterator[str]:
