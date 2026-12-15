@@ -26,7 +26,6 @@ from argparse import ArgumentParser
 from pysam import AlignmentFile, AlignedSegment
 from tinyalign import hamming_distance
 
-
 RAW_CELL_BARCODE_TAG = "CR"
 CORRECTED_CELL_BARCODE_TAG = "CB"
 BC1_LENGTH = 10
@@ -45,7 +44,11 @@ def main():
     )
     # parser.add_argument("--length", "-l", default=8, type=int, help="Barcode length")
     parser.add_argument(
-        "--mismatches", "-k", default=1, type=int, help="No. of allowed mismatches per cell barcode"
+        "--mismatches",
+        "-k",
+        default=1,
+        type=int,
+        help="No. of allowed mismatches per cell barcode",
     )
     parser.add_argument("bam")
     args = parser.parse_args()
@@ -88,7 +91,9 @@ def run(
             }
             with ExitStack() as stack:
                 files = {
-                    seq: stack.enter_context(AlignmentFile(paths[seq], mode="wb", template=inbam))
+                    seq: stack.enter_context(
+                        AlignmentFile(paths[seq], mode="wb", template=inbam)
+                    )
                     for seq in paths
                 }
                 for record in inbam:
@@ -132,7 +137,9 @@ class CellbarcodeCorrector:
 
         The record is modified in place.
         """
-        original_cb1, original_cb2 = extract_cell_barcodes(record.get_tag(RAW_CELL_BARCODE_TAG))
+        original_cb1, original_cb2 = extract_cell_barcodes(
+            record.get_tag(RAW_CELL_BARCODE_TAG)
+        )
 
         # Since the index does not contain sequences with N wildcards, we replace
         # them with "A" nucleotides. We want to count each N as an error, so if
@@ -172,7 +179,9 @@ class CellbarcodeCorrector:
 
 def extract_cell_barcodes(cb: str) -> tuple[str, str]:
     """Extract the two cell barcodes from the CB tag"""
-    assert len(cb) == BC1_LENGTH + BC2_LENGTH + 1, f"CB expected to consist of two barcodes of length {BC1_LENGTH}+{BC2_LENGTH}, separated by '-'"
+    assert (
+        len(cb) == BC1_LENGTH + BC2_LENGTH + 1
+    ), f"CB expected to consist of two barcodes of length {BC1_LENGTH}+{BC2_LENGTH}, separated by '-'"
 
     return cb[:BC1_LENGTH], cb[-BC2_LENGTH:]
 
@@ -247,7 +256,7 @@ def make_index(
         del index[t]
     print(f"Built an index containing {len(index)} strings", file=sys.stderr)
     if ambiguous:
-         print(f"  excluded {len(ambiguous)} ambiguous sequences.")
+        print(f"  excluded {len(ambiguous)} ambiguous sequences.")
     return index
 
 
