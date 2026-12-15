@@ -63,19 +63,7 @@ def run(
     print("Reading raw cell barcodes from this tag:", RAW_CELL_BARCODE_TAG)
     print("Writing corrected barcodes to this tag:", CORRECTED_CELL_BARCODE_TAG)
 
-    # Count how often cell barcodes occur
-    counts1 = Counter()
-    counts2 = Counter()
-    with AlignmentFile(bam) as inbam:
-        for record in inbam:
-            # What is in the CB tag was concatenated from two index sequences
-            cb1, cb2 = extract_cell_barcodes(record.get_tag(RAW_CELL_BARCODE_TAG))
-            counts1[cb1] += 1
-            counts2[cb2] += 1
-
-    # TODO hardcoded numbers
-    barcodes1 = [seq for (seq, count) in counts1.most_common()][:24]
-    barcodes2 = [seq for (seq, count) in counts2.most_common()][:16]
+    barcodes1, barcodes2 = infer_barcodes(bam)
     print("Detected cell barcodes:")
     print(*barcodes1)
     print(*barcodes2)
@@ -116,6 +104,24 @@ def run(
     print("Barcode statistics")
     print("Corrected barcodes:", corrector.n_corrected)
     print("Not corrected:", corrector.n_unknown)
+
+
+def infer_barcodes(bam: Path):
+    # Count how often cell barcodes occur
+    counts1 = Counter()
+    counts2 = Counter()
+    with AlignmentFile(bam) as inbam:
+        for record in inbam:
+            # What is in the CB tag was concatenated from two index sequences
+            cb1, cb2 = extract_cell_barcodes(record.get_tag(RAW_CELL_BARCODE_TAG))
+            counts1[cb1] += 1
+            counts2[cb2] += 1
+
+    # TODO hardcoded numbers
+    barcodes1 = [seq for (seq, count) in counts1.most_common()][:24]
+    barcodes2 = [seq for (seq, count) in counts2.most_common()][:16]
+
+    return barcodes1, barcodes2
 
 
 class CellbarcodeCorrector:
