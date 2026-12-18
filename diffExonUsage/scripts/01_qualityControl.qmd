@@ -151,7 +151,7 @@ sceList <- lapply(plates, function(plate){
 
 ## Checks
 
-We do some checks here. Note that I had to use both the place number and cell barcode to map our cells to the cell metadata from the group. Are we sure the plate and cell barcodes are correct there? According to NGI the cell barcodes should be unique even across plates, but that was not what I observed fro all plates. Maybe this is only true for plates that were processed together at the same time...
+We do some checks here. Note that I had to use both the plate number and cell barcode to map our cells to the cell metadata from the group. Are we sure the plate and cell barcodes are correct there? According to NGI the cell barcodes should be unique even across plates, but that was not what I observed fro all plates. Maybe this is only true for plates that were processed together at the same time...
 
 Do most cell barcodes agree, as in for how many of our corrected cell barcodes is there no metadata available (no match in th group's CB list)?
 ```{r}
@@ -193,7 +193,6 @@ sceList, inclL)
 lapply(sceList, function(sce){
     table(sce$CBfromGroup == sce$barcode, useNA = "ifany")
 })
-
 ```
 
 All the cell barcodes match those from the group. We have NA values for the cells which were not in the group's metadata.
@@ -486,6 +485,38 @@ ggplot(df, aes(x = plate, y = detectedGenes)) +
 There are plate differences and one could argue that we could filter even more cells from plate 3. We will keep this in mind in the t-SNE to see if detected genes drives any cluster differences and unwanted technical sources of variation. Overall, this is a very good quality dataset in terms of number of detected genes with most cells having the mass above 10k detected genes.
 
 Each plate would have a different hard cutoff. We use the MADs and set the same MAD cutoff across all plates to identify low quality cells based on number of detected genes. With this approach, we assume that most of the dataset, per plate, consists of high quality cells. It is important to know if a particular plate breaks this assumption. Cells are then identified as outliers based on the median absolute deviation (MAD) from the median number of detected genes across all cells. This is done on the log transformed detected genes. With a MAD=2, a one-sided test and assuming a normal distribution on the distances to the median number of detected genes, roughly 97.7% of cells should be kept. We can revisit the MAD cutoff again if this wasn't strict enough. I initially had set it to 2.
+
+We will for now mark the cells that would not pass quality with a MAD of 2, so that we can see where they fall when we do dimensionality reduction.
+
+```{r}
+#| label: passDetectedGenesStricter
+
+## MAD cutoff
+mads2 <- 2
+
+## Mark cells passing detectedGenes QC
+sceList <- lapply(sceList, function(sce){
+  outlier <- isOutlier(metric = sce$detectedGenes, 
+                       nmads = mads2, 
+                       type = "lower", 
+                       log = TRUE)
+  outlier <- as(outlier, "logical")
+  sce$passDetectedGenesStricter <- ! outlier
+  sce
+})
+
+## Plot
+df <- bind_rows(lapply(sceList, function(sce){as.data.frame(colData(sce))}), 
+                .id = "plate")                 
+ggplot(df, aes(x = plate, y = detectedGenes)) +
+  geom_violin(fill = "lightblue", alpha = 0.4) +
+  geom_quasirandom(aes(color = passDetectedGenesStricter), width = 0.15, 
+                   size = 0.5, alpha = 1) + 
+  theme_classic() + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1)) 
+```
+
+
 
 
 # Library size vs percMt
