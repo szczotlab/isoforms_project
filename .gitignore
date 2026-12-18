@@ -13,6 +13,7 @@ diffExonUsage/scripts/*_files
 diffExonUsage/metaData
 diffExonUsage/counts
 diffExonUsage/inclusionLists
+diffExonUsage/files
 
 .Rproj.user
 *.Rproj
