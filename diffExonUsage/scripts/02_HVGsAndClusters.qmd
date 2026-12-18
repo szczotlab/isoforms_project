@@ -1,0 +1,1291 @@
+---
+title: "02_HVGsAndClusters"
+author: "Dania Machlab"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+format: 
+  html:
+    toc: true
+    toc-depth: 4
+    number-sections: false
+    theme: yeti
+    highlight-style: tango
+editor: source
+knitr:
+  opts_chunk:
+    dev:
+      - png
+      - pdf
+params: 
+  sceListFilteredFile: "../RData/01_sceListFiltered.rds"
+  gtfFile: "../metaData/gencode.vM37.primary_assembly.annotation.gtf"
+---
+
+# Overview
+
+After doing initial cell filtering in script `01`, we proceed with a gene-centric analysis here. We namely will define highly variable genes, normalize for library size differences, do dimensionality reduction, check for plate and other potential batch effects, and if we can do some cell clustering. Counts per gene are obtained by summing the exon counts per gene.
+
+```{r}
+#| label: packages
+
+## Packages
+suppressPackageStartupMessages({
+    library(batchelor)
+    # library(BiocParallel)
+    library(dplyr)
+    library(DescTools)
+    # library(DropletUtils)
+    # library(geomtextpath)
+    # library(ggbeeswarm)
+    library(ggplot2)
+    # library(limma)
+    # library(Matrix)
+    library(patchwork)
+    # library(readxl)
+    library(Rtsne)
+    # library(scater)
+    library(scuttle)
+    # library(scrapper)
+    library(scran)
+    library(SingleCellExperiment)
+    library(ggrepel)
+    # library(stringr)
+    library(UpSetR)
+    library(ComplexHeatmap)
+    library(circlize)
+    library(uwot)
+    library(rtracklayer)
+})
+
+## Params
+(sceListFilteredFile <- params$sceListFilteredFile)
+(gtfFile <- params$gtfFile)
+```
+
+
+# Normalize per plate and check for "plate" effect
+
+Let's normalize the cell counts for library size differences per plate, select HVGs, do dimensionality reduction and see if there is a clear plate effect.
+
+## Correct for library size differences per plate
+
+```{r}
+#| warning: false
+
+## Read in list of filtered SCEs
+sceListFiltered <- readRDS(sceListFilteredFile)
+lapply(sceListFiltered, dim)
+
+## Normalize per plate (exon-wise)
+sceListFiltered <- lapply(sceListFiltered, function(sce){
+  # quickCluster 
+  quickClustersForNorm <- quickCluster(x = sce, 
+                                       method = "igraph", # (default) clusterig method
+                                       min.size = 100     # (default) min size of each cluster
+  )
+  # make sure there are not singletons
+  ncl <- table(quickClustersForNorm)
+  if (any(f <- ncl == 1)) { # throw singletons into largest clusters
+    quickClustersForNorm[quickClustersForNorm %in% which(f)] <- which.max(ncl)
+  }
+  # calculate norm factors using deconvolution within cluster
+  sce <- scran::computeSumFactors(sce, min.mean = 0.5, cluster = quickClustersForNorm)
+  # use calculated sizeFactors to normalize counts
+  sce <- scuttle::logNormCounts(sce)
+  # return sce
+  sce
+})
+
+## Normalize per plate (gene-wise)
+geneSceListFiltered <- lapply(sceListFiltered, function(sce){
+    sce <- scuttle::aggregateAcrossFeatures(sce, ids = rowData(sce)$GeneID)
+    sce
+})
+geneSceListFiltered <- lapply(geneSceListFiltered, function(sce){
+  # quickCluster 
+  quickClustersForNorm <- quickCluster(x = sce, 
+                                       method = "igraph", # (default) clusterig method
+                                       min.size = 100     # (default) min size of each cluster
+  )
+  # make sure there are not singletons
+  ncl <- table(quickClustersForNorm)
+  if (any(f <- ncl == 1)) { # throw singletons into largest clusters
+    quickClustersForNorm[quickClustersForNorm %in% which(f)] <- which.max(ncl)
+  }
+  # calculate norm factors using deconvolution within cluster
+  sce <- scran::computeSumFactors(sce, min.mean = 0.5, cluster = quickClustersForNorm)
+  # use calculated sizeFactors to normalize counts
+  sce <- scuttle::logNormCounts(sce)
+  # return sce
+  sce
+})
+```
+
+
+
+## Select highly variable genes (HVGs)
+
+```{r}
+#| warning: false
+#| fig-width: 10
+#| fig-height: 12
+
+## model gene-wise variance-mean relationship
+varMeanDf <- lapply(geneSceListFiltered, function(sce){
+    modelGeneVar(sce)
+})
+
+## Plot varriance-mean trend
+ylim <- c(0, max(sapply(varMeanDf, function(x){max(x$total)})))
+plotL <- lapply(names(varMeanDf), function(plate){
+  df <- varMeanDf[[plate]]
+  ggplot(df) + 
+    geom_point(aes(x = mean, y = total), alpha = 0.2, size = 0.5) + 
+    geom_line(aes(x = mean, y = tech), color = "dodgerblue", linewidth = 1.5) + 
+    xlab("Mean of log-expression") + 
+    ylab("Variance of log-expression") + 
+    ggtitle(plate) + 
+    ylim(ylim) + 
+    theme_bw() 
+})
+patchwork::wrap_plots(plotL, ncol = 3)
+```
+
+Plate 11 has overall less variable genes. Is this to be expected due to the conditions on this plate or did something go wrong here?
+
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+df <- bind_rows(lapply(varMeanDf, function(x){as.data.frame(x)}), .id = "plate")
+ggplot(df) + 
+  geom_line(aes(x = mean, y = tech, color = plate), linewidth = 1.5) + 
+  xlab("Mean of log-expression") + 
+  ylab("Variance of log-expression") + 
+  theme_bw() 
+```
+
+
+Since the main trends are somewhat comparable between plates, we will select HVGs per plate based on a certain distance from the trend rather than specifying the same number of top HVGs per plate. This is because plate 11 for example would have much less top variable genes selected and we don't want the selection to bleed into the background.
+
+```{r}
+#| fig-width: 15
+#| fig-height: 12
+
+
+# combVarMeanDf <- combineVar(varMeanDf) #-> not happy with the selection, some genes I would visually select per plate were not chosen
+# selGenes <- combVarMeanDf$bio > 1
+
+## Select HVGs per plate 
+hvgs <- unique(unlist(lapply(varMeanDf, function(df){
+    rownames(df)[df$bio > 1]
+})))
+length(hvgs)
+
+ylim <- c(0, max(sapply(varMeanDf, function(x){max(x$total)})))
+plotL <- lapply(names(varMeanDf), function(plate){
+  df <- varMeanDf[[plate]]
+  df$geneID <- rownames(df)
+  ggplot(df) + 
+    geom_point(aes(x = mean, y = total, color = geneID %in% hvgs), alpha = 0.2, size = 0.5) + 
+    geom_line(aes(x = mean, y = tech), color = "dodgerblue", linewidth = 1.5) + 
+    xlab("Mean of log-expression") + 
+    ylab("Variance of log-expression") + 
+    ggtitle(plate) + 
+    ylim(ylim) + 
+    theme_bw() 
+})
+patchwork::wrap_plots(plotL, ncol = 3)
+
+## Add selected HVGs to SCE list
+geneSceListFiltered <- lapply(geneSceListFiltered, function(sce){
+    rowData(sce)$HVG <- rowData(sce)$GeneID %in% hvgs
+    sce
+})
+```
+
+
+## Dimensionality reduction using HVGs
+
+```{r}
+#| fig-width: 18
+#| fig-height: 4
+
+## Create joint SCE
+geneSceListFiltered <- lapply(names(geneSceListFiltered), function(plate){
+    sce <- geneSceListFiltered[[plate]]
+    sce$plate <- plate
+    sce
+})
+sce <- do.call(what = SingleCellExperiment::cbind, args = geneSceListFiltered)
+sce
+
+## PCA
+mat <- as.matrix(logcounts(sce)[rowData(sce)$HVG, ])
+set.seed(123)
+pca <- prcomp(x = t(mat), 
+              retx = TRUE, 
+              center = TRUE, 
+              scale. = FALSE
+)
+
+## Variance explained by top PCs
+sum <- summary(pca)
+df <- data.frame(percVarExpl = sum$importance["Proportion of Variance", ] * 100, 
+                 PC = factor(colnames(sum$importance), 
+                             levels = DescTools::SortMixed(colnames(sum$importance))))
+
+## top 100 PCs
+ggplot(df[1:100, ]) + 
+  geom_bar(aes(x = PC, y = percVarExpl), stat = "identity") + 
+  theme_bw() + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+
+## Add PCA to SCE (top 50)
+pcaTop50 <- pca$x[, 1:50]
+all(rownames(pcaTop50) == colnames(sce))
+reducedDim(sce, "PCA") <- pcaTop50
+```
+
+```{r}
+#| fig-width: 15
+#| fig-height: 15
+
+## t-SNE 
+set.seed(12345)
+tsne <- Rtsne(X = reducedDim(sce, "PCA"), 
+              dims = 2, 
+              pca = FALSE,    # do not perform a PCA
+              perplexity = 50 # (Default 30) related to number of nearest neighbors to use when constructing the embedding
+)
+tsne <- tsne$Y
+colnames(tsne) <- c("TSNE1", "TSNE2")
+rownames(tsne) <- rownames(reducedDim(sce, "PCA"))
+reducedDim(sce, "TSNE") <- tsne
+sce
+
+## prepare to plot
+df <- cbind(reducedDim(sce, "TSNE"), colData(sce))
+df$log2Sum <- log2(df$sum + 1)
+colBy <- c("log2Sum", "detected", "detectedGenes", "subsets_ribo_percent", 
+           "subsets_Mt_percent", "plate", "groupPlateName", "groupSequencer", 
+           "groupFC", "groupTrimming", "groupSeqSetup", "cluster", "condition")
+
+
+## randomly shuffle points
+set.seed(123)
+df <- df[sample(nrow(df)), ]
+
+## plot
+plotL <- lapply(colBy, function(c){
+  if(c %in% c("log2Sum", "detected", "detectedGenes", "subsets_ribo_percent",
+              "subsets_Mt_percent", "sumLogCounts")){
+    ggplot(df, aes(x=TSNE1, y=TSNE2)) +
+    geom_point(aes(color = .data[[c]]), alpha = 1, size = 0.5) +
+    scale_color_viridis_c() +
+    theme_classic()
+  } else {
+    ggplot(df, aes(x=TSNE1, y=TSNE2)) +
+    geom_point(aes(color = .data[[c]]), alpha = 1, size = 0.5) +
+    #scale_color_brewer(palette = "Dark2") +
+    theme_classic()
+  }
+})
+patchwork::wrap_plots(plotL, ncol = 3)
+
+```
+
+There are two groups with fewer detected exons, and one of them has fewer detected genes, thought they don't stand out on the library size metric. Why are there differences between detected genes and exons for these two? 
+
+
+```{r}
+#| fig-width: 12
+#| fig-height: 10
+
+ggplot(df, aes(x=TSNE1, y=TSNE2)) +
+    geom_point(data = subset(df, select=-cluster), size = 0.5, color = "grey") + 
+    geom_point(aes(color = cluster), alpha = 1, size = 0.5) +
+    theme_classic() + 
+    facet_wrap(~cluster)
+ 
+ggplot(df, aes(x=TSNE1, y=TSNE2)) +
+    geom_point(data = subset(df, select=-plate), size = 0.5, color = "grey") + 
+    geom_point(aes(color = plate), alpha = 1, size = 0.5) +
+    theme_classic() + 
+    facet_wrap(~plate)
+```
+
+
+```{r}
+#| fig-width: 30
+#| fig-height: 30
+
+df |> 
+    as_tibble() |> 
+    mutate(animal = as.factor(Animal.number)) |> 
+    ggplot(aes(x=TSNE1, y=TSNE2)) +
+    geom_point(data = ~ dplyr::select(.x, -animal), size = 0.5, color = "grey") + 
+    geom_point(aes(color = animal), alpha = 1, size = 0.5) +
+    theme_classic() + 
+    theme(legend.position = "none") + 
+    facet_wrap(~animal)
+
+df |> 
+    as_tibble() |> 
+    mutate(stimulus = as.factor(stimulus)) |> 
+    ggplot(aes(x=TSNE1, y=TSNE2)) +
+    geom_point(data = ~ dplyr::select(.x, -stimulus), size = 0.5, color = "grey") + 
+    geom_point(aes(color = stimulus), alpha = 1, size = 1) +
+    theme_classic() + 
+    theme(legend.position = "none") + 
+    facet_wrap(~stimulus)
+```
+
+
+
+The cells without a cluster label also seem to have fewer detected genes, but comparable library sizes to the rest. They may be excluded if we filter a bit more harshly on the detected genes. For now we just keep track of them. There's also another group with fewer detected exons, but not fewer detected genes. Are there biological reasons for this (different cell types) or are bothe groups just low quality cells we need to filter out? We see the cells mixing quite nicely regardless of plate or sequencer (except maybe plate 11?). We also see the library size and number of detected genes evenly mixed and comparable across all cell groups with teh exception of the unmarked once we mentioned. Is there a plate effect for plate number 11? Plate 11 also didn't have that many highly variable genes, are they mostly the same cell type?
+
+Plate 11 only has stimulus cells, though we don't know which stimuli as there are so many.
+
+Overall not too bad witht heir defined clusters and the natural groupings on the t-SNE. We will do a more thorough comparisons and examine the differences once we define our own clusters.
+
+
+
+## Select highly variable exons (HVEs)
+
+With genes, we assume a negative binomial distr (or poisson?). What does this look like for the exons?
+Explore the theoretical assumptions here. My impression is that the same assumptions apply; we are still dealing with counts.
+
+
+```{r}
+#| warning: false
+#| fig-width: 10
+#| fig-height: 12
+
+## model gene-wise variance-mean relationship
+varMeanDf <- lapply(sceListFiltered, function(sce){
+    modelGeneVar(sce)
+})
+
+## Plot variance-mean trend
+ylim <- c(0, max(sapply(varMeanDf, function(x){max(x$total)})))
+plotL <- lapply(names(varMeanDf), function(plate){
+  df <- varMeanDf[[plate]]
+  ggplot(df) + 
+    geom_point(aes(x = mean, y = total), alpha = 0.2, size = 0.5) + 
+    geom_line(aes(x = mean, y = tech), color = "dodgerblue", linewidth = 1.5) + 
+    xlab("Mean of log-expression") + 
+    ylab("Variance of log-expression") + 
+    ggtitle(plate) + 
+    ylim(ylim) + 
+    theme_bw() 
+})
+patchwork::wrap_plots(plotL, ncol = 3)
+```
+
+Again in plate 11 there's fewer highly variable features.
+
+
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+df <- bind_rows(lapply(varMeanDf, function(x){as.data.frame(x)}), .id = "plate")
+ggplot(df) + 
+  geom_line(aes(x = mean, y = tech, color = plate), linewidth = 1.5) + 
+  xlab("Mean of log-expression") + 
+  ylab("Variance of log-expression") + 
+  theme_bw() 
+```
+
+
+
+```{r}
+#| fig-width: 15
+#| fig-height: 12
+
+
+# combVarMeanDf <- combineVar(varMeanDf) #-> not happy with the selection, some genes I would visually select per plate were not chosen
+# selGenes <- combVarMeanDf$bio > 1
+
+## Select HVEs per plate 
+hves <- unique(unlist(lapply(varMeanDf, function(df){
+    rownames(df)[df$bio > 1]
+})))
+length(hves)
+
+ylim <- c(0, max(sapply(varMeanDf, function(x){max(x$total)})))
+plotL <- lapply(names(varMeanDf), function(plate){
+  df <- varMeanDf[[plate]]
+  df$exonID <- rownames(df)
+  ggplot(df) + 
+    geom_point(aes(x = mean, y = total, color = exonID %in% hves), alpha = 0.2, size = 0.5) + 
+    geom_line(aes(x = mean, y = tech), color = "dodgerblue", linewidth = 1.5) + 
+    xlab("Mean of log-expression") + 
+    ylab("Variance of log-expression") + 
+    ggtitle(plate) + 
+    ylim(ylim) + 
+    theme_bw() 
+})
+patchwork::wrap_plots(plotL, ncol = 3)
+
+## Add selected HVEs to SCE list
+sceListFiltered <- lapply(sceListFiltered, function(sce){
+    rowData(sce)$HVE <- rownames(sce) %in% hves
+    sce
+})
+
+## Add previously selected HVGs to SCE
+sceListFiltered <- lapply(sceListFiltered, function(sce){
+    rowData(sce)$HVG <- rowData(sce)$GeneID %in% hvgs
+    sce
+})
+
+## Are the HVEs also belonging to HVGs?
+lapply(sceListFiltered, function(sce){
+    table(HVE = rowData(sce)$HVE, HVG = rowData(sce)$HVG)
+})
+```
+
+Many HVEs (~1/3) do not belong to HVGs, and most HVGs do not have HVEs.
+
+
+## Dimensionality reduction using HVEs
+
+```{r}
+#| fig-width: 18
+#| fig-height: 4
+
+## Create joint SCE
+sceListFiltered <- lapply(names(sceListFiltered), function(plate){
+    sce <- sceListFiltered[[plate]]
+    sce$plate <- plate
+    sce
+})
+sce <- do.call(what = SingleCellExperiment::cbind, args = sceListFiltered)
+sce
+
+## PCA
+mat <- as.matrix(logcounts(sce)[rowData(sce)$HVE, ])
+set.seed(123)
+pca <- prcomp(x = t(mat), 
+              retx = TRUE, 
+              center = TRUE, 
+              scale. = FALSE
+)
+
+## Variance explained by top PCs
+sum <- summary(pca)
+df <- data.frame(percVarExpl = sum$importance["Proportion of Variance", ] * 100, 
+                 PC = factor(colnames(sum$importance), 
+                             levels = DescTools::SortMixed(colnames(sum$importance))))
+
+## top 100 PCs
+ggplot(df[1:100, ]) + 
+  geom_bar(aes(x = PC, y = percVarExpl), stat = "identity") + 
+  theme_bw() + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+
+## Add PCA to SCE (top 50)
+pcaTop50 <- pca$x[, 1:50]
+all(rownames(pcaTop50) == colnames(sce))
+reducedDim(sce, "PCA") <- pcaTop50
+```
+
+
+
+```{r}
+#| fig-width: 15
+#| fig-height: 15
+
+## t-SNE 
+set.seed(12345)
+tsne <- Rtsne(X = reducedDim(sce, "PCA"), 
+              dims = 2, 
+              pca = FALSE,    # do not perform a PCA
+              perplexity = 50 # (Default 30) related to number of nearest neighbors to use when constructing the embedding
+)
+tsne <- tsne$Y
+colnames(tsne) <- c("TSNE1", "TSNE2")
+rownames(tsne) <- rownames(reducedDim(sce, "PCA"))
+reducedDim(sce, "TSNE") <- tsne
+sce
+
+## prepare to plot
+df <- cbind(reducedDim(sce, "TSNE"), colData(sce))
+df$log2Sum <- log2(df$sum + 1)
+colBy <- c("log2Sum", "detected", "detectedGenes", "subsets_ribo_percent", 
+           "subsets_Mt_percent", "plate", "groupPlateName", "groupSequencer", 
+           "groupFC", "groupTrimming", "groupSeqSetup", "cluster", "condition")
+
+
+## randomly shuffle points
+set.seed(123)
+df <- df[sample(nrow(df)), ]
+
+## plot
+plotL <- lapply(colBy, function(c){
+  if(c %in% c("log2Sum", "detected", "detectedGenes", "subsets_ribo_percent",
+              "subsets_Mt_percent", "sumLogCounts")){
+    ggplot(df, aes(x=TSNE1, y=TSNE2)) +
+    geom_point(aes(color = .data[[c]]), alpha = 1, size = 0.5) +
+    scale_color_viridis_c() +
+    theme_classic()
+  } else {
+    ggplot(df, aes(x=TSNE1, y=TSNE2)) +
+    geom_point(aes(color = .data[[c]]), alpha = 1, size = 0.5) +
+    #scale_color_brewer(palette = "Dark2") +
+    theme_classic()
+  }
+})
+patchwork::wrap_plots(plotL, ncol = 3)
+```
+
+The picture is quite similar to what we had on the gene level with HVGs, although some groups are now more fluidly connected. Would it be interesting to define clusters in this space and compare to the gene-wise? How do we interpret this and what can we expect?
+
+
+```{r}
+#| fig-width: 12
+#| fig-height: 10
+
+ggplot(df, aes(x=TSNE1, y=TSNE2)) +
+    geom_point(data = subset(df, select=-cluster), size = 0.5, color = "grey") + 
+    geom_point(aes(color = cluster), alpha = 1, size = 0.5) +
+    theme_classic() + 
+    facet_wrap(~cluster)
+ 
+ggplot(df, aes(x=TSNE1, y=TSNE2)) +
+    geom_point(data = subset(df, select=-plate), size = 0.5, color = "grey") + 
+    geom_point(aes(color = plate), alpha = 1, size = 0.5) +
+    theme_classic() + 
+    facet_wrap(~plate)
+```
+
+# Summarize conditions
+
+
+## Animals
+
+We will be making use of the animal information when creating pseudo-bulks down the line, to have biological replicates and get reasonable estimates of the biological source of variance between samples of the same condition. Let's have a look at how many animals we have.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 8
+
+## Cells per animal
+table(sce$Animal.number)
+
+## Animals per plate
+spl <- split(sce$Animal.number, sce$plate)
+lengths(spl)
+upset(fromList(spl), nintersects = NA, nsets = length(spl))
+
+## Animals per label (cluster labels from the research group)
+mat <- unclass(table(sce$Animal.number, sce$cluster))
+colFun <- colorRamp2(c(0, max(mat)/2, max(mat)), c("white", "forestgreen", "red"))
+Heatmap(mat, name = "#cells", show_row_names = FALSE, col = colFun)
+```
+
+Most animals are not shared across plates. Plates 7,9 and 11 have the lowest number of different animals of origin.
+
+
+## Cells per cluster
+
+Lets have a quick overview on the numbers of cells per condition and per given cell type from the group. We will re-visit this once we have our own cluster labels.
+
+```{r}
+df <- table(sce$cluster, sce$condition, useNA = "ifany")
+df <- cbind(df, controlOverStimulus = df[, "control"] / df[, "stimulus"])
+df
+```
+
+
+## Cells per stimulus and cluster
+
+```{r}
+mat <- unclass(table(sce$cluster, sce$stimulus, useNA = "ifany"))
+colFun <- colorRamp2(c(0, max(mat)/2, max(mat)), c("white", "forestgreen", "red"))
+Heatmap(mat, name = "#cells", col = colFun)
+
+mat <- unclass(table(sce$cluster, sce$condition, useNA = "ifany"))
+colFun <- colorRamp2(c(0, max(mat)/2, max(mat)), c("white", "forestgreen", "red"))
+Heatmap(mat, name = "#cells", col = colFun)
+```
+
+
+## Cells per stimulus and plate
+
+```{r}
+mat <- unclass(table(sce$plate, sce$condition, useNA = "ifany"))
+colFun <- colorRamp2(c(0, max(mat)/2, max(mat)), c("white", "forestgreen", "red"))
+Heatmap(mat, name = "#cells", col = colFun)
+```
+
+
+# Normalize across plates
+
+Since there is no visible batch effect from plate (plate 11 to be re-visited), we will proceed with correcting for library size differences (taking into account to an extent the differences across plates when scaling factors are computed), but without doing any batch correction for plate (or other sources like sequencer type for example). We will use `multiBatchNorm` to adjust for differences in sequencing depth between plates The function recomputes log-normalized expression values after adjusting the size factors for systematic differences in coverage between SingleCellExperiment objects. (Size factors only remove biases between cells within a single batch.) This improves the quality of the correction by removing one aspect of the technical differences between plates.
+
+We will calculate the size factors for each cell using the gene-level SCE objects. We will use the same size factors to correct the counts on the exon level.
+
+
+## On the gene count matrix
+
+```{r}
+#| warning: false
+#| fig-width: 8
+#| fig-height: 4
+
+## Read in list of filtered SCEs again
+sceListFiltered <- readRDS(sceListFilteredFile)
+
+## Create the gene x cell SCEs
+geneSceListFiltered <- lapply(sceListFiltered, function(sce){
+    sce <- scuttle::aggregateAcrossFeatures(sce, ids = rowData(sce)$GeneID)
+    sce
+})
+
+## Calculate size factors (per cell)
+geneSceListFiltered <- lapply(geneSceListFiltered, function(sce){
+  # quickCluster 
+  quickClustersForNorm <- quickCluster(x = sce, 
+                                       method = "igraph", # (default) clustering method
+                                       min.size = 100     # (default) min size of each cluster
+  )
+  # make sure there are not singletons
+  ncl <- table(quickClustersForNorm)
+  if (any(f <- ncl == 1)) { # throw singletons into largest clusters
+    quickClustersForNorm[quickClustersForNorm %in% which(f)] <- which.max(ncl)
+  }
+  # calculate norm factors using deconvolution within cluster
+  sce <- scran::computeSumFactors(sce, min.mean = 0.5, cluster = quickClustersForNorm)
+  # use calculated sizeFactors to normalize counts
+  sce <- scuttle::logNormCounts(sce)
+  # return sce
+  sce
+})
+
+## Adjust the calculated size factors with multiBatchNorm
+geneSceListFilteredNorm <- multiBatchNorm(geneSceListFiltered)
+
+## Compare the sum of the log2 counts with and without `multiBatchNorm`
+dfNorm <- bind_rows(lapply(geneSceListFiltered, function(sce){
+    data.frame(sumLog2counts = colSums(logcounts(sce)), 
+                  sizeFactors = sizeFactors(sce))
+}),  .id = "plate")
+dfMultiBatchNorm <- bind_rows(lapply(geneSceListFilteredNorm, function(sce){
+    data.frame(sumLog2counts = colSums(logcounts(sce)), 
+                  sizeFactors = sizeFactors(sce))
+}),  .id = "plate")
+
+p1 <- ggplot(dfNorm) + 
+  geom_violin(aes(x = plate, y = sumLog2counts), fill = "steelblue") +
+  theme_bw() + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+
+p2 <- ggplot(dfMultiBatchNorm) + 
+  geom_violin(aes(x = plate, y = sumLog2counts), fill = "steelblue") +
+  theme_bw() + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+
+p1 + p2
+
+all(rownames(dfNorm) == rownames(dfMultiBatchNorm))
+df <- data.frame(sizeFactorNorm = dfNorm$sizeFactor, 
+                 sizeFactorMultiBatchNorm = dfMultiBatchNorm$sizeFactor, 
+                 plate = dfNorm$plate, 
+                 sum = dfNorm$sum)
+
+ggplot(df, aes(x = sizeFactorNorm, y = sizeFactorMultiBatchNorm, 
+               color = log2(sum+1))) + 
+  geom_point(alpha = 1) + 
+  scale_color_viridis_c() + 
+  geom_abline(slope = 1, intercept = 0) + 
+  theme_bw() + 
+  facet_wrap(~plate)
+```
+
+
+## Use the calculated size factors on the exon count matrix
+
+```{r}
+#| warning: false
+#| fig-width: 8
+#| fig-height: 4
+
+## Add calculated size factors to exon by cell SCEs
+sceListFiltered <- mapply(function(sce, sceGeneNorm){
+    # add the calculated size fcators
+    sizeFactors(sce) <- sizeFactors(sceGeneNorm)
+    # use the size factors to normalize the count matrix
+    sce <- scuttle::logNormCounts(sce)
+    # return the sce
+    sce
+}, sceListFiltered, geneSceListFilteredNorm)
+
+## Adjust the calculated size factors with multiBatchNorm
+sceListFilteredNorm <- multiBatchNorm(sceListFiltered)
+
+## Compare the sum of the log2 counts with and without `multiBatchNorm`
+dfNorm <- bind_rows(lapply(sceListFiltered, function(sce){
+    data.frame(sumLog2counts = colSums(logcounts(sce)), 
+                  sizeFactors = sizeFactors(sce))
+}),  .id = "plate")
+dfMultiBatchNorm <- bind_rows(lapply(sceListFilteredNorm, function(sce){
+    data.frame(sumLog2counts = colSums(logcounts(sce)), 
+                  sizeFactors = sizeFactors(sce))
+}),  .id = "plate")
+
+p1 <- ggplot(dfNorm) + 
+  geom_violin(aes(x = plate, y = sumLog2counts), fill = "steelblue") +
+  theme_bw() + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+
+p2 <- ggplot(dfMultiBatchNorm) + 
+  geom_violin(aes(x = plate, y = sumLog2counts), fill = "steelblue") +
+  theme_bw() + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+
+p1 + p2
+
+all(rownames(dfNorm) == rownames(dfMultiBatchNorm))
+df <- data.frame(sizeFactorNorm = dfNorm$sizeFactor, 
+                 sizeFactorMultiBatchNorm = dfMultiBatchNorm$sizeFactor, 
+                 plate = dfNorm$plate, 
+                 sum = dfNorm$sum)
+
+ggplot(df, aes(x = sizeFactorNorm, y = sizeFactorMultiBatchNorm, 
+               color = log2(sum+1))) + 
+  geom_point(alpha = 1) + 
+  scale_color_viridis_c() + 
+  geom_abline(slope = 1, intercept = 0) + 
+  theme_bw() + 
+  facet_wrap(~plate)
+```
+
+This picture looked similar or even identical to what I get when calculating sizefactors using the exon by cell count matrix. 
+
+
+# Select highly variable genes (HVGs)
+
+We will do clustering using the gene by cell matrix, to define our cell types. We will start here by selecting hte highly variable genes. We do this per plate and use the union of the selected genes.
+
+```{r}
+#| warning: false
+#| fig-width: 10
+#| fig-height: 12
+
+## Model gene-wise variance-mean relationship
+varMeanDf <- lapply(geneSceListFilteredNorm, function(sce){
+    modelGeneVar(sce)
+})
+
+## Plot varriance-mean trend
+ylim <- c(0, max(sapply(varMeanDf, function(x){max(x$total)})))
+plotL <- lapply(names(varMeanDf), function(plate){
+  df <- varMeanDf[[plate]]
+  ggplot(df) + 
+    geom_point(aes(x = mean, y = total), alpha = 0.2, size = 0.5) + 
+    geom_line(aes(x = mean, y = tech), color = "dodgerblue", linewidth = 1.5) + 
+    xlab("Mean of log-expression") + 
+    ylab("Variance of log-expression") + 
+    ggtitle(plate) + 
+    ylim(ylim) + 
+    theme_bw() 
+})
+patchwork::wrap_plots(plotL, ncol = 3)
+```
+
+
+As noted before, plate 11 has overall less variable genes. It only has stimulus cells and not that many different animal sources. 
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+df <- bind_rows(lapply(varMeanDf, function(x){as.data.frame(x)}), .id = "plate")
+ggplot(df) + 
+  geom_line(aes(x = mean, y = tech, color = plate), linewidth = 1.5) + 
+  xlab("Mean of log-expression") + 
+  ylab("Variance of log-expression") + 
+  theme_bw() 
+```
+
+
+
+```{r}
+#| fig-width: 15
+#| fig-height: 12
+
+## Select HVGs per plate 
+hvgs <- unique(unlist(lapply(varMeanDf, function(df){
+    rownames(df)[df$bio > 1]
+})))
+length(hvgs)
+
+ylim <- c(0, max(sapply(varMeanDf, function(x){max(x$total)})))
+plotL <- lapply(names(varMeanDf), function(plate){
+  df <- varMeanDf[[plate]]
+  df$geneID <- rownames(df)
+  ggplot(df) + 
+    geom_point(aes(x = mean, y = total, color = geneID %in% hvgs), alpha = 0.2, size = 0.5) + 
+    geom_line(aes(x = mean, y = tech), color = "dodgerblue", linewidth = 1.5) + 
+    xlab("Mean of log-expression") + 
+    ylab("Variance of log-expression") + 
+    ggtitle(plate) + 
+    ylim(ylim) + 
+    theme_bw() 
+})
+patchwork::wrap_plots(plotL, ncol = 3)
+
+## Add selected HVGs to SCE list
+geneSceListFilteredNorm <- lapply(geneSceListFilteredNorm, function(sce){
+    rowData(sce)$HVG <- rowData(sce)$GeneID %in% hvgs
+    sce
+})
+```
+
+# Dimensionality reductions using HVGs
+
+
+## PCA
+
+```{r}
+#| fig-width: 18
+#| fig-height: 4
+
+## Create joint SCE
+geneSceListFilteredNorm <- lapply(names(geneSceListFilteredNorm), function(plate){
+    sce <- geneSceListFilteredNorm[[plate]]
+    sce$plate <- plate
+    sce
+})
+sce <- do.call(what = SingleCellExperiment::cbind, args = geneSceListFilteredNorm)
+sce
+
+## Fix the gene information using the gtf file (now it has taken the first exon start and end)
+gtf <- rtracklayer::import(gtfFile)
+gtf <- gtf[gtf$type == "gene"]
+m <- match(rowData(sce)$GeneID, gtf$gene_id)
+any(is.na(m))
+gtf <- gtf[m] 
+all(rowData(sce)$GeneID == gtf$gene_id)
+all(rowData(sce)$ExonChr == as.character(seqnames(gtf)))
+all(rowData(sce)$ExonStrand == as.character(strand(gtf)))
+all(rowData(sce)$GeneName == gtf$gene_name)
+all(rowData(sce)$GeneType == gtf$gene_type)
+rowData(sce)$GeneStart <- start(gtf)
+rowData(sce)$GeneEnd <- end(gtf)
+rowData(sce)$GeneStrand <- as.character(strand(gtf))
+rowData(sce)$GeneWidth <- width(gtf)
+rowData(sce)$GeneSource <- gtf$source
+rowData(sce)$GeneLevel <- gtf$level
+rowData(sce)$GeneMGIid <- gtf$mgi_id
+rowData(sce) <- rowData(sce)[, !grepl("Exon", colnames(rowData(sce)))]
+
+## PCA
+mat <- as.matrix(logcounts(sce)[rowData(sce)$HVG, ])
+set.seed(123)
+pca <- prcomp(x = t(mat), 
+              retx = TRUE, 
+              center = TRUE, 
+              scale. = FALSE
+)
+
+## Variance explained by top PCs
+sum <- summary(pca)
+df <- data.frame(percVarExpl = sum$importance["Proportion of Variance", ] * 100, 
+                 PC = factor(colnames(sum$importance), 
+                             levels = DescTools::SortMixed(colnames(sum$importance))))
+
+## top 100 PCs
+ggplot(df[1:100, ]) + 
+  geom_bar(aes(x = PC, y = percVarExpl), stat = "identity") + 
+  theme_bw() + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+
+## Add PCA to SCE (top 50)
+pcaTop50 <- pca$x[, 1:50]
+all(rownames(pcaTop50) == colnames(sce))
+reducedDim(sce, "PCA") <- pcaTop50
+```
+
+```{r}
+#| fig-width: 15
+#| fig-height: 15
+
+## prepare to plot
+df <- cbind(reducedDim(sce, "PCA"), colData(sce))
+df$log2Sum <- log2(df$sum + 1)
+colBy <- c("log2Sum", "detected", "detectedGenes", "subsets_ribo_percent", 
+           "subsets_Mt_percent", "plate", "groupPlateName", "groupSequencer", 
+           "groupFC", "groupTrimming", "groupSeqSetup", "cluster", "condition")
+
+
+## randomly shuffle points
+set.seed(123)
+df <- df[sample(nrow(df)), ]
+
+## plot
+plotL <- lapply(colBy, function(c){
+  if(c %in% c("log2Sum", "detected", "detectedGenes", "subsets_ribo_percent",
+              "subsets_Mt_percent", "sumLogCounts")){
+    ggplot(df, aes(x=PC1, y=PC2)) +
+    geom_point(aes(color = .data[[c]]), alpha = 1, size = 0.5) +
+    scale_color_viridis_c() +
+    xlab(paste0("PC1 (", round(sum$importance["Proportion of Variance", "PC1"] * 100, digits = 2), "%)")) + 
+    ylab(paste0("PC2 (", round(sum$importance["Proportion of Variance", "PC2"] * 100, digits = 2), "%)")) +
+    theme_classic()
+  } else {
+    ggplot(df, aes(x=PC1, y=PC2)) +
+    geom_point(aes(color = .data[[c]]), alpha = 1, size = 0.5) +
+    xlab(paste0("PC1 (", round(sum$importance["Proportion of Variance", "PC1"] * 100, digits = 2), "%)")) + 
+    ylab(paste0("PC2 (", round(sum$importance["Proportion of Variance", "PC2"] * 100, digits = 2), "%)")) +
+    #scale_color_brewer(palette = "Dark2") +
+    theme_classic()
+  }
+})
+patchwork::wrap_plots(plotL, ncol = 3)
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 10
+
+ggplot(df, aes(x=PC1, y=PC2)) +
+    geom_point(data = subset(df, select=-cluster), size = 0.5, color = "grey") + 
+    geom_point(aes(color = cluster), alpha = 1, size = 0.5) +
+    xlab(paste0("PC1 (", round(sum$importance["Proportion of Variance", "PC1"] * 100, digits = 2), "%)")) + 
+    ylab(paste0("PC2 (", round(sum$importance["Proportion of Variance", "PC2"] * 100, digits = 2), "%)")) + 
+    theme_classic() + 
+    facet_wrap(~cluster)
+ 
+ggplot(df, aes(x=PC1, y=PC2)) +
+    geom_point(data = subset(df, select=-plate), size = 0.5, color = "grey") + 
+    geom_point(aes(color = plate), alpha = 1, size = 0.5) +
+    xlab(paste0("PC1 (", round(sum$importance["Proportion of Variance", "PC1"] * 100, digits = 2), "%)")) + 
+    ylab(paste0("PC2 (", round(sum$importance["Proportion of Variance", "PC2"] * 100, digits = 2), "%)")) +
+    theme_classic() + 
+    facet_wrap(~plate)
+```
+
+The given cell groups names are already nicely arranged in the PCA. 
+
+
+## t-SNE
+
+
+```{r}
+#| fig-width: 15
+#| fig-height: 15
+
+## t-SNE 
+set.seed(12345)
+tsne <- Rtsne(X = reducedDim(sce, "PCA"), 
+              dims = 2, 
+              pca = FALSE,    # do not perform a PCA
+              perplexity = 50 # (Default 30) related to number of nearest neighbors to use when constructing the embedding
+)
+tsne <- tsne$Y
+colnames(tsne) <- c("TSNE1", "TSNE2")
+rownames(tsne) <- rownames(reducedDim(sce, "PCA"))
+reducedDim(sce, "TSNE") <- tsne
+sce
+
+## prepare to plot
+df <- cbind(reducedDim(sce, "TSNE"), colData(sce))
+df$log2Sum <- log2(df$sum + 1)
+colBy <- c("log2Sum", "detected", "detectedGenes", "subsets_ribo_percent", 
+           "subsets_Mt_percent", "plate", "groupPlateName", "groupSequencer", 
+           "groupFC", "groupTrimming", "groupSeqSetup", "cluster", "condition", 
+           "passDetectedGenesStricter")
+
+
+## randomly shuffle points
+set.seed(123)
+df <- df[sample(nrow(df)), ]
+
+## plot
+plotL <- lapply(colBy, function(c){
+  if(c %in% c("log2Sum", "detected", "detectedGenes", "subsets_ribo_percent",
+              "subsets_Mt_percent", "sumLogCounts")){
+    ggplot(df, aes(x=TSNE1, y=TSNE2)) +
+    geom_point(aes(color = .data[[c]]), alpha = 1, size = 0.5) +
+    scale_color_viridis_c() +
+    theme_classic()
+  } else {
+    ggplot(df, aes(x=TSNE1, y=TSNE2)) +
+    geom_point(aes(color = .data[[c]]), alpha = 1, size = 0.5) +
+    #scale_color_brewer(palette = "Dark2") +
+    theme_classic()
+  }
+})
+patchwork::wrap_plots(plotL, ncol = 3)
+```
+
+
+```{r}
+#| fig-width: 12
+#| fig-height: 10
+
+ggplot(df, aes(x=TSNE1, y=TSNE2)) +
+    geom_point(data = subset(df, select=-cluster), size = 0.5, color = "grey") + 
+    geom_point(aes(color = cluster), alpha = 1, size = 0.5) +
+    theme_classic() + 
+    facet_wrap(~cluster)
+ 
+ggplot(df, aes(x=TSNE1, y=TSNE2)) +
+    geom_point(data = subset(df, select=-plate), size = 0.5, color = "grey") + 
+    geom_point(aes(color = plate), alpha = 1, size = 0.5) +
+    theme_classic() + 
+    facet_wrap(~plate)
+```
+
+
+## Umap
+
+
+
+```{r}
+#| fig-width: 15
+#| fig-height: 15
+
+## UMAP
+set.seed(12345)
+umap <- umap(reducedDim(sce, "PCA"))
+colnames(umap) <- c("UMAP1", "UMAP2")
+rownames(umap) <- rownames(reducedDim(sce, "PCA"))
+reducedDim(sce, "UMAP") <- umap
+sce
+
+## prepare to plot
+df <- cbind(reducedDim(sce, "UMAP"), colData(sce))
+df$log2Sum <- log2(df$sum + 1)
+colBy <- c("log2Sum", "detected", "detectedGenes", "subsets_ribo_percent", 
+           "subsets_Mt_percent", "plate", "groupPlateName", "groupSequencer", 
+           "groupFC", "groupTrimming", "groupSeqSetup", "cluster", "condition")
+
+
+## randomly shuffle points
+set.seed(123)
+df <- df[sample(nrow(df)), ]
+
+## plot
+plotL <- lapply(colBy, function(c){
+  if(c %in% c("log2Sum", "detected", "detectedGenes", "subsets_ribo_percent",
+              "subsets_Mt_percent", "sumLogCounts")){
+    ggplot(df, aes(x=UMAP1, y=UMAP2)) +
+    geom_point(aes(color = .data[[c]]), alpha = 1, size = 0.5) +
+    scale_color_viridis_c() +
+    theme_classic()
+  } else {
+    ggplot(df, aes(x=UMAP1, y=UMAP2)) +
+    geom_point(aes(color = .data[[c]]), alpha = 1, size = 0.5) +
+    #scale_color_brewer(palette = "Dark2") +
+    theme_classic()
+  }
+})
+patchwork::wrap_plots(plotL, ncol = 3)
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 10
+
+ggplot(df, aes(x=UMAP1, y=UMAP2)) +
+    geom_point(data = subset(df, select=-cluster), size = 0.5, color = "grey") + 
+    geom_point(aes(color = cluster), alpha = 1, size = 0.5) +
+    theme_classic() + 
+    facet_wrap(~cluster)
+ 
+ggplot(df, aes(x=UMAP1, y=UMAP2)) +
+    geom_point(data = subset(df, select=-plate), size = 0.5, color = "grey") + 
+    geom_point(aes(color = plate), alpha = 1, size = 0.5) +
+    theme_classic() + 
+    facet_wrap(~plate)
+```
+
+
+# Color by marker genes
+
+Let's look at the gene expression of some known marker genes. 
+
+```{r}
+
+## Add gene names to the rownames
+rownames(sce) <- paste0(rownames(sce), "_", rowData(sce)$GeneName)
+
+## Marker genes
+genes <- c("ENSMUSG00000000214.12_Th", "ENSMUSG00000051207.8_Mrgprd", 
+           "ENSMUSG00000078698.4_Mrgpra3", "ENSMUSG00000004366.5_Sst", 
+           "ENSMUSG00000025905.15_Oprk1", "ENSMUSG00000047904.7_Sstr2", 
+           "ENSMUSG00000033717.7_Adra2a", "ENSMUSG00000030790.16_Adm", 
+           "ENSMUSG00000074457.11_S100a16", "ENSMUSG00000029281.14_Smr2", 
+           "ENSMUSG00000055254.16_Ntrk2", "ENSMUSG00000028222.3_Calb1", 
+           "ENSMUSG00000005716.17_Pvalb", "ENSMUSG00000030110.14_Ret", 
+           "ENSMUSG00000030525.9_Chrna7", "ENSMUSG00000032303.9_Chrna3", 
+           "ENSMUSG00000052430.16_Bmpr1b", "ENSMUSG00000059187.13_Tafa1", 
+           "ENSMUSG00000038276.13_Asic3", "ENSMUSG00000016494.10_Cd34", 
+           "ENSMUSG00000070550.3_Mrgprb4")
+```
+
+
+## On t-SNE
+
+
+```{r}
+#| fig-width: 18
+#| fig-height: 15
+
+## Prepare to plot
+df <- do.call(cbind, list(as.data.frame(reducedDim(sce, "TSNE")), 
+                          as.data.frame(as.matrix(t(assays(sce)$logcounts)[, genes])), 
+                          as.data.frame(colData(sce))))
+set.seed(123)
+df <- df[sample(nrow(df)), ]
+
+## plot
+plotL <- lapply(genes, function(g){
+  ggplot(df, aes(x=TSNE1, y=TSNE2)) + 
+    geom_point(aes(color = .data[[g]]), size = 0.5) + 
+    scale_color_viridis_c() + 
+    theme_classic()
+  })
+patchwork::wrap_plots(plotL, ncol = 3)  
+```
+
+```{r}
+#| fig-width: 30
+#| fig-height: 40
+
+## plot
+plotL <- lapply(genes, function(g){
+    ggplot(df, aes(x=TSNE1, y=TSNE2)) + 
+        geom_point(data = select(df, -cluster), color = "grey", size = 0.5) + 
+        geom_point(aes(color = .data[[g]]), size = 0.5) + 
+        scale_color_viridis_c() + 
+        theme_classic() + 
+        facet_wrap(~cluster, nrow = 1)
+})
+patchwork::wrap_plots(plotL, ncol = 1)  
+```
+
+One important difference to note on this gene count matrix is that we are not making use of UMIs. We have se-duplicated relying on genomic coordinates only. Additionally, we are using the full transcript to count. UMI reads are restricted to the start of the gene. Could this explain why we see some differences within defined group?
+
+
+# How many cells does it take to create a good pseudo-bulk generally-speaking?
+
+1. ref with all cells summed
+2. ref with cells of each cluster summed
+3. randomly sub-sample several cell set sizes from the biggest cluster 
+4. evaluate library complexity: detected genes vs total lib size for all
+
+The hope is to capture the saturation trend, although maybe imprefectly, and see where we need to be in terms of number of cells.
+
+## Gene-level
+
+```{r}
+
+## Bulk with all cells
+cntBulkAll <- rowSums(counts(sce))
+
+## Bulk per cluster (for now choose their cluster label)
+spl <- split(colnames(sce), sce$cluster)
+cntBulkCluster <- do.call(cbind, lapply(spl, function(cells){
+    rowSums(counts(sce[, cells]))
+}) )
+
+## All as one
+cnt <- cbind(cntBulkAll, cntBulkCluster)
+detected <- cnt > 0
+nCells <- c(ncol(sce), lengths(spl))
+
+## Prepare to plot
+df <- data.frame(libSize = colSums(cnt), 
+                 nDetectedGenes = colSums(detected), 
+                 nCells = nCells, 
+                 label = colnames(cnt))
+
+## Plot
+ggplot(df, aes(x = libSize, y = nDetectedGenes)) + 
+    geom_point(aes(color = label)) + 
+    geom_label_repel(aes(label = nCells)) + 
+    theme_bw()
+```
+
+What does this mean? We will probably need to subsample the numbers of cells to be similar when creating pseudo-bulks, and be aware that we don't have a very good pseudo-bulk represented in each, but at least they should be technically comparable. To be honest I am a little surprised. I had the feeling, with samrtSeq2 around 200 cells should capture it well.. Are there other plots to look at?
+
+What if we randomly subsample cells regardless of the cluster they belong to.
+```{r}
+
+## Bulk with all cells
+cntBulkAll <- rowSums(counts(sce))
+
+## Bulk per cluster (for now choose their cluster label)
+nCells <- seq(20, ncol(sce), by = 100)
+names(nCells) <- nCells
+spl <- lapply(nCells, function(n){
+    set.seed(123)
+    sample(x = colnames(sce), size = n, replace = FALSE)
+})
+cntBulkCluster <- do.call(cbind, lapply(spl, function(cells){
+    rowSums(counts(sce[, cells]))
+}) )
+
+## All as one
+cnt <- cbind(cntBulkAll, cntBulkCluster)
+detected <- cnt > 0
+nCells <- c(ncol(sce), lengths(spl))
+
+## Prepare to plot
+df <- data.frame(libSize = colSums(cnt), 
+                 nDetectedGenes = colSums(detected), 
+                 nCells = nCells, 
+                 label = colnames(cnt))
+
+## Plot
+ggplot(df, aes(x = libSize, y = nDetectedGenes)) + 
+    geom_point(aes(color = nCells)) + 
+    geom_label_repel(aes(label = nCells)) + 
+    theme_bw()
+```
+
+# Save
+
+```{r}
+
+## Save SCE
+saveRDS(sce, "../RData/02_geneSCEobject.rds")
+
+## Save SCE objects separately
+write.table(as.data.frame(rowData(sce)), "../files/02_geneInformation.txt", sep = "\t", quote = FALSE, 
+            row.names = FALSE)
+write.table(as.data.frame(colData(sce)), "../files/02_cellInformation.txt", sep = "\t", quote = FALSE, 
+            row.names = FALSE)
+write.table(as.matrix(counts(sce)), "../files/02_rawCounts.txt", sep = "\t", quote = FALSE, 
+            row.names = FALSE, col.names = TRUE)
+write.table(as.matrix(logcounts(sce)), "../files/02_log2NormCounts.txt", sep = "\t", quote = FALSE, 
+            row.names = FALSE, col.names = TRUE)
+write.table(reducedDim(sce, type = "PCA"), "../files/02_PCA.txt", sep = "\t", quote = FALSE, 
+            row.names = FALSE, col.names = TRUE)
+write.table(reducedDim(sce, type = "TSNE"), "../files/02_TSNE.txt", sep = "\t", quote = FALSE, 
+            row.names = FALSE, col.names = TRUE)
+write.table(reducedDim(sce, type = "UMAP"), "../files/02_UMAP.txt", sep = "\t", quote = FALSE, 
+            row.names = FALSE, col.names = TRUE)
+```
+
+
+
+# Remarks
+
+- We are lucky we see bigger differences between the cell types or clusters than technical sources of variance such as from the plate, sequencers, flow cells etc.
+
+- Remains to be seen and interesting to focus on specific clusters, do the dimensionality reduction and see how things look and if we can see a clear stimulus vs control effect with enough cells. Though I think we have too few (stimulus) cells there.
+
+- There are so many stimuli? Can they be grouped together somehow or do we expect some to behave more similarly to each other? Otherwise we have very few cells from some stimuli and it may be nice to make sense of these and what we want to test or look for w.r.t control vs stimulus. What about time lines and collections w.r.t inflammation for example (during and after)? Could that explain why we see distinct groupings for the same cell type sometimes?
+
+- One important difference to note on this gene count matrix is that we are not making use of UMIs. We have se-duplicated relying on genomic coordinates only. Additionally, we are using the full transcript to count. UMI reads are restricted to the start of the gene. Could this explain why we see some differences within defined group?
+
+
+
